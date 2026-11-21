@@ -1,0 +1,17 @@
+Package: steampp
+Version: 1.0.0
+Section: net
+Priority: optional
+Architecture: amd64
+Maintainer: <your-name> <you@example.com>
+Installed-Size: 98103
+Depends: libc6 (>= 2.17), libgcc-s1, libstdc++6, zlib1g, libssl3 | libssl1.1, libicu70 | libicu72 | libicu74 | libicu-dev
+Recommends: netcat-openbsd
+Homepage: https://github.com/<your-name>/<repo>
+Description: Lightweight accelerator for headless servers
+ Accelerates access to GitHub, Docker Hub, npm and other developer
+ resources from mainland China. Ships as a single self-contained
+ binary with HTTP proxy, SOCKS5 and reverse proxy in one process.
+ .
+ Designed for servers without a desktop environment; binds to
+ 127.0.0.1 by default and never exposes ports to the network.

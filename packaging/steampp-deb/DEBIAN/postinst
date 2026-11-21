@@ -1,0 +1,17 @@
+#!/bin/sh
+set -e
+
+# 创建系统用户（无登录权限）
+if ! id -u steampp >/dev/null 2>&1; then
+    adduser --system --group --no-create-home --home /var/lib/steampp steampp
+fi
+
+# 数据目录（配置、证书都写在这里）
+mkdir -p /var/lib/steampp
+chown steampp:steampp /var/lib/steampp
+
+systemctl daemon-reload
+systemctl enable steampp.service >/dev/null 2>&1 || true
+systemctl restart steampp.service || true
+
+exit 0

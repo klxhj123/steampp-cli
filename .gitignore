@@ -1,0 +1,23 @@
+# 编译输出
+bin/
+obj/
+publish/
+*.exe
+*.dll
+*.pdb
+
+# IDE
+.vs/
+.vscode/
+*.user
+*.suo
+
+# 运行时
+certs/
+scripts/
+*.pid
+*.log
+
+# 系统
+Thumbs.db
+.DS_Store

@@ -1,0 +1,19 @@
+[Unit]
+Description=SteamPP CLI - headless developer accelerator
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=steampp
+Group=steampp
+WorkingDirectory=/var/lib/steampp
+Environment=HOME=/var/lib/steampp
+ExecStart=/usr/bin/steampp start --low-spec
+Restart=on-failure
+RestartSec=5
+NoNewPrivileges=true
+PrivateTmp=true
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,45 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net8.0</TargetFramework>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+    <RootNamespace>SteamPP.CLI</RootNamespace>
+    <AssemblyName>steampp</AssemblyName>
+    <Version>1.0.0</Version>
+    <Description>Steam++ Accelerator CLI - Lightweight reverse proxy accelerator</Description>
+    <GenerateDocumentationFile>false</GenerateDocumentationFile>
+  </PropertyGroup>
+
+  <!-- 服务器版：编译期切换产物名和行为（dotnet publish -p:ServerBuild=true） -->
+  <PropertyGroup Condition="'$(ServerBuild)' == 'true'">
+    <AssemblyName>steampp-server</AssemblyName>
+    <DefineConstants>$(DefineConstants);STEAMPP_SERVER</DefineConstants>
+    <Description>Steam++ Accelerator CLI - Windows Server edition (runs as a Windows service)</Description>
+  </PropertyGroup>
+
+  <!-- 用于反向代理的 ASP.NET Core framework reference -->
+  <ItemGroup>
+    <FrameworkReference Include="Microsoft.AspNetCore.App" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <PackageReference Include="Yarp.ReverseProxy" Version="2.3.0" />
+    <PackageReference Include="BouncyCastle.Cryptography" Version="2.4.0" />
+    <PackageReference Include="System.CommandLine" Version="2.0.0-beta4.22272.1" />
+  </ItemGroup>
+
+  <!-- Windows 服务支持只进服务器版 -->
+  <ItemGroup Condition="'$(ServerBuild)' == 'true'">
+    <PackageReference Include="System.ServiceProcess.ServiceController" Version="8.0.0" />
+    <!-- 服务器版：托管堆硬上限 256MB，防止长期运行内存缓慢增长拖垮小内存机器 -->
+    <RuntimeHostConfigurationOption Include="System.GC.HeapHardLimit" Value="268435456" />
+    <RuntimeHostConfigurationOption Include="System.GC.Concurrent" Value="false" />
+  </ItemGroup>
+
+  <ItemGroup Condition="'$(ServerBuild)' != 'true'">
+    <Compile Remove="Services\WindowsServiceHost.cs" />
+  </ItemGroup>
+
+</Project>
