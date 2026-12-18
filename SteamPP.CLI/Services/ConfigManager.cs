@@ -84,7 +84,8 @@ public static class ConfigManager
             EnableScripts = false,
             CertDir = "certs",
             LogLevel = "info",
-            UpstreamProxy = null
+            UpstreamProxy = null,
+            AllowLocalTargets = false
         };
     }
 }

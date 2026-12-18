@@ -27,7 +27,7 @@ This project fills that gap: **one binary, scp it up, it works.**
 |---------|---------|
 | Single-file deploy | Self-contained .NET 8 publish, no runtime on target |
 | Three protocols | HTTP proxy + SOCKS5 + reverse proxy |
-| Built-in IP pool | 29 common domains, works out of the box |
+| Built-in IP pool | 25 common domains, works out of the box |
 | Automatic failover | Unreachable IPs are blacklisted for 2 minutes, next one is used |
 | Low-spec mode | `--low-spec` disables DoH/scripts, shrinks buffers, caps concurrency |
 | One-command setup | `setup all` configures git / npm / apt / pip |
@@ -200,11 +200,13 @@ steampp service uninstall   # Windows: remove the service
     { "domain": "github.com", "target_ip": "" }
   ],
   "enable_scripts": false,
-  "log_level": "info"
+  "log_level": "info",
+  "allow_local_targets": false
 }
 ```
 
 Leave `target_ip` empty in `domain_mappings` to use the built-in pool; set it to force a specific IP.
+`allow_local_targets` defaults to `false`: the proxy refuses loopback and link-local targets (including cloud metadata endpoints). Enable it only if you really need to reach local services through the proxy.
 
 ## What low-spec mode changes
 

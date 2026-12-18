@@ -27,7 +27,7 @@ scp steampp server:/tmp/ && ssh server /tmp/steampp start
 |------|------|
 | 单文件部署 | 自包含 .NET 8 发布，目标机无需任何运行时 |
 | 三协议一体 | HTTP 代理 + SOCKS5 + 反向代理 |
-| 内置加速 IP 池 | 29 个常用域名，开箱即用 |
+| 内置加速 IP 池 | 25 个常用域名，开箱即用 |
 | 故障自动切换 | IP 不可达进黑名单 2 分钟，自动换下一个 |
 | 低配模式 | `--low-spec` 关闭 DoH/脚本、缩小缓冲区、限制并发 |
 | 一键配置 | `setup all` 自动配好 git / npm / apt / pip |
@@ -200,11 +200,13 @@ steampp service uninstall   # Windows：卸载服务
     { "domain": "github.com", "target_ip": "" }
   ],
   "enable_scripts": false,
-  "log_level": "info"
+  "log_level": "info",
+  "allow_local_targets": false
 }
 ```
 
 `domain_mappings` 里 `target_ip` 留空则使用内置 IP 池；填了则强制走指定 IP。
+`allow_local_targets` 默认为 `false`，代理会拒绝本机与链路本地目标（含云元数据地址）；确实需要通过代理访问本机服务时再打开。
 
 ## 低配模式做了什么
 

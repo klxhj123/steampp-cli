@@ -361,12 +361,21 @@ public static class Program
                 Console.WriteLine("[LowSpec] 低配模式已启用：禁用 DoH/脚本，缩短超时，限制 50 并发");
             }
 
+            // 监听非回环地址时明确告知风险：本代理没有任何认证
+            if (!IPAddress.TryParse(config.ListenIp, out var listenAddr) || !IPAddress.IsLoopback(listenAddr))
+            {
+                Console.ForegroundColor = ConsoleColor.Yellow;
+                Console.WriteLine($"[WARN] 监听地址 {config.ListenIp} 不是回环地址，而本代理不提供任何认证。");
+                Console.WriteLine("[WARN] 同网段/公网任何人都能借它访问内网，请确认这是有意配置。");
+                Console.ResetColor();
+            }
+
             var configDir = Path.GetDirectoryName(configPath ?? ConfigManager.DefaultConfigPath) ?? ".";
             var certDir = Path.IsPathRooted(config.CertDir) ? config.CertDir : Path.Combine(configDir, config.CertDir);
             var scriptDir = Path.IsPathRooted(config.ScriptDir) ? config.ScriptDir : Path.Combine(configDir, config.ScriptDir);
 
             _httpClient = new HttpClient();
-            var dnsResolver = new DnsResolver(_httpClient, config.DohServers);
+            var dnsResolver = new DnsResolver(_httpClient, config.DohServers, config.EnableDoh);
             var certManager = new CertificateManager(certDir);
             var flowStats = new FlowStatisticService();
             ScriptLoader? scriptLoader = config.EnableScripts ? new ScriptLoader(scriptDir) : null;
@@ -379,7 +388,8 @@ public static class Program
                 _socks5Service = new Socks5ProxyService(
                     config.ListenIp, socks5Port, dnsResolver,
                     maxConnections: config.MaxConnections,
-                    tunnelIdleTimeoutSeconds: config.TunnelIdleTimeoutSeconds);
+                    tunnelIdleTimeoutSeconds: config.TunnelIdleTimeoutSeconds,
+                    allowLocalTargets: config.AllowLocalTargets);
                 await _socks5Service.StartAsync();
                 Console.WriteLine($"[SOCKS5] SSH/git clone:");
                 Console.WriteLine($"  GIT_SSH_COMMAND=\"ssh -o 'ProxyCommand=nc -X 5 -x {config.ListenIp}:{socks5Port} %h %p'\" git clone git@github.com:xxx.git");
@@ -434,9 +444,9 @@ public static class Program
 
         try
         {
+            // PID 已通过进程名 + 启动时间校验，不会误杀被复用的 PID
             Process.GetProcessById(pid.Value).Kill(true);
             Console.WriteLine($"[Stop] 已停止进程 PID={pid.Value}");
-            ProcessManager.Unlock();
         }
         catch (Exception ex) { Console.WriteLine($"[Stop] 停止失败: {ex.Message}"); }
     }

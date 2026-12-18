@@ -18,18 +18,20 @@ public class Socks5ProxyService : IAsyncDisposable
     private readonly DnsResolver _dnsResolver;
     private readonly int _maxConnections;
     private readonly TimeSpan _tunnelIdleTimeout;
+    private readonly bool _allowLocalTargets;
     private int _currentConnections;
 
     public bool IsRunning => _running;
 
     public Socks5ProxyService(string listenIp, int port, DnsResolver dnsResolver,
-        int maxConnections = 0, int tunnelIdleTimeoutSeconds = 300)
+        int maxConnections = 0, int tunnelIdleTimeoutSeconds = 300, bool allowLocalTargets = false)
     {
         _listenIp = listenIp;
         _port = port;
         _dnsResolver = dnsResolver;
         _maxConnections = maxConnections;
         _tunnelIdleTimeout = TimeSpan.FromSeconds(tunnelIdleTimeoutSeconds);
+        _allowLocalTargets = allowLocalTargets;
     }
 
     public async Task StartAsync()
@@ -142,18 +144,14 @@ public class Socks5ProxyService : IAsyncDisposable
             await ReadExactAsync(clientStream, portBytes, 2, ct);
             targetPort = (portBytes[0] << 8) | portBytes[1];
 
-            // 3. 解析目标 IP（用我们的加速解析器）
-            IPAddress? resolvedIp = null;
-            if (!IPAddress.TryParse(targetHost, out _))
-            {
-                resolvedIp = await _dnsResolver.ResolveAsync(targetHost, ct);
-            }
+            // 3. 解析目标 IP（用我们的加速解析器，返回全部候选）
+            IReadOnlyList<IPAddress> candidates;
+            if (IPAddress.TryParse(targetHost, out var directIp))
+                candidates = new[] { directIp };
             else
-            {
-                resolvedIp = IPAddress.Parse(targetHost);
-            }
+                candidates = await _dnsResolver.ResolveAllAsync(targetHost, ct);
 
-            if (resolvedIp == null)
+            if (candidates.Count == 0)
             {
                 // 发送失败响应
                 await clientStream.WriteAsync(new byte[] { 0x05, 0x01, 0x00, 0x01, 0, 0, 0, 0, 0, 0 }, ct);
@@ -161,23 +159,30 @@ public class Socks5ProxyService : IAsyncDisposable
                 return;
             }
 
-            Console.WriteLine($"[SOCKS5] {targetHost}:{targetPort} -> {resolvedIp}");
+            // 4. 逐个候选 IP 尝试连接（不可达的自动进黑名单换下一个）
+            using var upstream = await UpstreamConnector.ConnectAsync(
+                candidates, targetPort, _allowLocalTargets, _dnsResolver.MarkIpFailed, ct);
 
-            // 4. 连接目标
-            using var upstream = new TcpClient();
-            await upstream.ConnectAsync(resolvedIp, targetPort, ct);
+            if (upstream == null)
+            {
+                // 0x02 = connection not allowed by ruleset（目标被策略拦截或全部不可用）
+                await clientStream.WriteAsync(new byte[] { 0x05, 0x02, 0x00, 0x01, 0, 0, 0, 0, 0, 0 }, ct);
+                client.Close();
+                return;
+            }
+
+            Console.WriteLine($"[SOCKS5] {targetHost}:{targetPort} -> {upstream.RemoteEndPoint}");
 
             // 5. 发送成功响应
             await clientStream.WriteAsync(
                 new byte[] { 0x05, 0x00, 0x00, 0x01, 0, 0, 0, 0, 0, 0 }, ct);
 
-            // 6. 双向转发 - 等双方都完成，带空闲超时
-            using var upstreamStream = upstream.GetStream();
-            using var tunnelCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
-            tunnelCts.CancelAfter(_tunnelIdleTimeout);
+            // 6. 双向转发 - 只有双方都静默超过空闲超时才关闭
+            using var upstreamStream = new NetworkStream(upstream, ownsSocket: false);
+            using var idle = new IdleWatchdog(_tunnelIdleTimeout, ct);
 
-            var t1 = CopyDuplexAsync(clientStream, upstreamStream, tunnelCts.Token);
-            var t2 = CopyDuplexAsync(upstreamStream, clientStream, tunnelCts.Token);
+            var t1 = CopyDuplexAsync(clientStream, upstreamStream, idle);
+            var t2 = CopyDuplexAsync(upstreamStream, clientStream, idle);
             await Task.WhenAll(t1, t2);
         }
         catch (Exception ex)
@@ -203,13 +208,32 @@ public class Socks5ProxyService : IAsyncDisposable
         return total;
     }
 
-    private static async Task CopyDuplexAsync(Stream from, Stream to, CancellationToken ct)
+    private static async Task CopyDuplexAsync(Stream from, Stream to, IdleWatchdog idle)
     {
+        var buffer = new byte[81920];
+        var ct = idle.Token;
+
         try
         {
-            await from.CopyToAsync(to, 81920, ct);
+            int bytesRead;
+            while ((bytesRead = await from.ReadAsync(buffer, 0, buffer.Length, ct)) > 0)
+            {
+                idle.Touch();
+                await to.WriteAsync(buffer, 0, bytesRead, ct);
+                await to.FlushAsync(ct);
+                idle.Touch();
+            }
+
+            if (to is NetworkStream networkStream)
+            {
+                try { networkStream.Socket.Shutdown(SocketShutdown.Send); } catch { }
+            }
         }
-        catch when (!ct.IsCancellationRequested) { }
+        catch (OperationCanceledException) { }
+        catch
+        {
+            idle.Cancel();
+        }
     }
 
     public async ValueTask DisposeAsync()

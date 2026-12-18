@@ -1,5 +1,8 @@
+using System.Runtime.Versioning;
+using System.Security.AccessControl;
 using System.Security.Cryptography;
 using System.Security.Cryptography.X509Certificates;
+using System.Security.Principal;
 using System.Text;
 using Org.BouncyCastle.Asn1.X509;
 using Org.BouncyCastle.Crypto;
@@ -8,6 +11,7 @@ using Org.BouncyCastle.Crypto.Operators;
 using Org.BouncyCastle.Crypto.Parameters;
 using Org.BouncyCastle.Math;
 using Org.BouncyCastle.OpenSsl;
+using Org.BouncyCastle.Pkcs;
 using Org.BouncyCastle.Security;
 using Org.BouncyCastle.X509;
 using Org.BouncyCastle.X509.Extension;
@@ -19,16 +23,55 @@ namespace SteamPP.CLI.Services;
 /// </summary>
 public class CertificateManager
 {
+    // 内存中最多缓存多少个域名证书，防止任意 SNI 把内存/磁盘撑爆
+    private const int MaxCachedDomainCerts = 256;
+
     private readonly string _certDir;
     private X509Certificate2? _rootCert;
     private AsymmetricKeyParameter? _rootPrivateKey;
     private readonly Dictionary<string, (X509Certificate2 Cert, AsymmetricKeyParameter Key)> _domainCerts = new();
+    private readonly Queue<string> _domainCertOrder = new();
     private readonly object _lock = new();
 
     public CertificateManager(string certDir)
     {
         _certDir = certDir;
+        EnsureCertDir();
+    }
+
+    /// <summary>
+    /// 证书目录里放的是根 CA 私钥，必须是只有当前用户可以进入/写入的目录。
+    /// </summary>
+    private void EnsureCertDir()
+    {
         Directory.CreateDirectory(_certDir);
+
+        if (OperatingSystem.IsWindows())
+        {
+            RestrictWindowsAcl(_certDir, isDirectory: true);
+            return;
+        }
+
+        try
+        {
+            var mode = File.GetUnixFileMode(_certDir);
+            if ((mode & (UnixFileMode.GroupWrite | UnixFileMode.OtherWrite)) != 0)
+            {
+                throw new InvalidOperationException(
+                    $"证书目录 {_certDir} 允许组或其他用户写入，其他人可以替换根证书与私钥，已拒绝使用。请执行 chmod 700 \"{_certDir}\" 后重试。");
+            }
+
+            File.SetUnixFileMode(_certDir,
+                UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
+        }
+        catch (InvalidOperationException)
+        {
+            throw;
+        }
+        catch
+        {
+            // 文件系统不支持 Unix 权限位时无法加固，不阻断启动
+        }
     }
 
     /// <summary>
@@ -48,19 +91,25 @@ public class CertificateManager
             {
                 try
                 {
-                    _rootCert = new X509Certificate2(rootCertPath);
-                    _rootPrivateKey = LoadPrivateKey(rootKeyPath);
+                    var key = LoadPrivateKey(rootKeyPath);
+                    _rootCert = AttachPrivateKey(LoadCertificate(rootCertPath), key);
+                    _rootPrivateKey = key;
                     return (_rootCert, _rootPrivateKey);
                 }
-                catch
+                catch (Exception ex)
                 {
+                    // 不再自动重建：重建会换掉已经装进系统信任库的根证书，导致所有 HTTPS 静默失效
+                    throw new InvalidOperationException(
+                        $"根证书加载失败: {rootCertPath} / {rootKeyPath}。" +
+                        "为避免静默更换已安装到系统信任库的根证书，已中止启动。" +
+                        "请修复这两个文件，或删除整个证书目录后重新执行 'steampp cert install'。" +
+                        $"原始错误: {ex.Message}", ex);
                 }
             }
 
             (_rootCert, _rootPrivateKey) = GenerateRootCertificate();
             SaveCertificate(_rootCert, rootCertPath);
             SavePrivateKey(_rootPrivateKey, rootKeyPath);
-            RestrictPrivateKeyPermissions(rootKeyPath);
 
             return (_rootCert, _rootPrivateKey);
         }
@@ -78,34 +127,68 @@ public class CertificateManager
         {
             if (_domainCerts.TryGetValue(safeDomain, out var cached))
                 return cached.Cert;
+        }
 
-            string certPath = Path.Combine(_certDir, $"{safeDomain}.crt");
-            string keyPath = Path.Combine(_certDir, $"{safeDomain}.key");
+        string certPath = Path.Combine(_certDir, $"{safeDomain}.crt");
+        string keyPath = Path.Combine(_certDir, $"{safeDomain}.key");
 
-            if (File.Exists(certPath) && File.Exists(keyPath))
+        // 磁盘加载 / 签发都在锁外完成：RSA 生成很慢，放在锁内会让所有握手串行阻塞
+        (X509Certificate2 Cert, AsymmetricKeyParameter Key)? loaded = null;
+        if (File.Exists(certPath) && File.Exists(keyPath))
+        {
+            try
             {
-                try
-                {
-                    var cert = new X509Certificate2(certPath);
-                    var key = LoadPrivateKey(keyPath);
-                    _domainCerts[safeDomain] = (cert, key);
-                    return cert;
-                }
-                catch
-                {
-                }
+                var key = LoadPrivateKey(keyPath);
+                loaded = (AttachPrivateKey(LoadCertificate(certPath), key), key);
+            }
+            catch
+            {
+                // 文件损坏则重新签发覆盖
+                loaded = null;
+            }
+        }
+
+        var result = loaded ?? GenerateAndSaveDomainCertificate(domain, certPath, keyPath);
+
+        lock (_lock)
+        {
+            // 并发下可能已被另一个握手写入，优先复用
+            if (_domainCerts.TryGetValue(safeDomain, out var existing))
+                return existing.Cert;
+
+            _domainCerts[safeDomain] = result;
+            if (!_domainCertOrder.Contains(safeDomain))
+                _domainCertOrder.Enqueue(safeDomain);
+
+            while (_domainCertOrder.Count > MaxCachedDomainCerts)
+            {
+                var evicted = _domainCertOrder.Dequeue();
+                if (evicted == safeDomain) continue;
+
+                _domainCerts.Remove(evicted);
+                TryDeleteCertFiles(evicted);
             }
 
-            var (rootCert, rootKey) = GetOrCreateRootCertificate();
-            var (domainCert, domainKey) = GenerateDomainCertificate(domain, rootCert, rootKey);
-
-            SaveCertificate(domainCert, certPath);
-            SavePrivateKey(domainKey, keyPath);
-            RestrictPrivateKeyPermissions(keyPath);
-
-            _domainCerts[safeDomain] = (domainCert, domainKey);
-            return domainCert;
+            return result.Cert;
         }
+    }
+
+    private (X509Certificate2 Cert, AsymmetricKeyParameter Key) GenerateAndSaveDomainCertificate(
+        string domain, string certPath, string keyPath)
+    {
+        var (rootCert, rootKey) = GetOrCreateRootCertificate();
+        var generated = GenerateDomainCertificate(domain, rootCert, rootKey);
+
+        SaveCertificate(generated.Cert, certPath);
+        SavePrivateKey(generated.Key, keyPath);
+
+        return generated;
+    }
+
+    private void TryDeleteCertFiles(string safeDomain)
+    {
+        try { File.Delete(Path.Combine(_certDir, $"{safeDomain}.crt")); } catch { }
+        try { File.Delete(Path.Combine(_certDir, $"{safeDomain}.key")); } catch { }
     }
 
     /// <summary>
@@ -128,16 +211,53 @@ public class CertificateManager
     }
 
     /// <summary>
-    /// 限制私钥文件权限（仅所有者可读写）
+    /// 限制私钥文件权限（仅当前用户可读写）
     /// </summary>
     private static void RestrictPrivateKeyPermissions(string keyPath)
     {
-        if (OperatingSystem.IsWindows()) return;
+        if (OperatingSystem.IsWindows())
+        {
+            RestrictWindowsAcl(keyPath, isDirectory: false);
+            return;
+        }
+
         try
         {
             File.SetUnixFileMode(keyPath, UnixFileMode.UserRead | UnixFileMode.UserWrite);
         }
         catch { /* 老版本 .NET 或不支持的文件系统 */ }
+    }
+
+    [SupportedOSPlatform("windows")]
+    private static void RestrictWindowsAcl(string path, bool isDirectory)
+    {
+        try
+        {
+            var currentUser = WindowsIdentity.GetCurrent().User;
+            if (currentUser == null) return;
+
+            if (isDirectory)
+            {
+                var dirSecurity = new DirectorySecurity();
+                dirSecurity.SetAccessRuleProtection(true, false);
+                dirSecurity.AddAccessRule(new FileSystemAccessRule(currentUser, FileSystemRights.FullControl,
+                    InheritanceFlags.ContainerInherit | InheritanceFlags.ObjectInherit, PropagationFlags.None,
+                    AccessControlType.Allow));
+                new DirectoryInfo(path).SetAccessControl(dirSecurity);
+            }
+            else
+            {
+                var fileSecurity = new FileSecurity();
+                fileSecurity.SetAccessRuleProtection(true, false);
+                fileSecurity.AddAccessRule(new FileSystemAccessRule(currentUser, FileSystemRights.FullControl,
+                    AccessControlType.Allow));
+                new FileInfo(path).SetAccessControl(fileSecurity);
+            }
+        }
+        catch
+        {
+            // 非 NTFS / 无权限时不阻断启动
+        }
     }
 
     /// <summary>
@@ -187,7 +307,7 @@ public class CertificateManager
         var signatureFactory = new Asn1SignatureFactory("SHA256WithRSA", keyPair.Private, secureRandom);
         var certificate = certificateGenerator.Generate(signatureFactory);
 
-        var cert = new X509Certificate2(certificate.GetEncoded());
+        var cert = AttachPrivateKey(new X509Certificate2(certificate.GetEncoded()), keyPair.Private);
         return (cert, keyPair.Private);
     }
 
@@ -232,13 +352,43 @@ public class CertificateManager
         var signatureFactory = new Asn1SignatureFactory("SHA256WithRSA", rootPrivateKey, secureRandom);
         var certificate = certificateGenerator.Generate(signatureFactory);
 
-        var cert = new X509Certificate2(certificate.GetEncoded());
+        var cert = AttachPrivateKey(new X509Certificate2(certificate.GetEncoded()), keyPair.Private);
         return (cert, keyPair.Private);
+    }
+
+    /// <summary>
+    /// 把 BouncyCastle 私钥绑定到证书上（Kestrel 握手要求证书带私钥）。
+    /// 通过一次 PKCS#12 往返生成不依赖外部 RSA 实例的自包含证书。
+    /// </summary>
+    private static X509Certificate2 AttachPrivateKey(X509Certificate2 cert, AsymmetricKeyParameter privateKey)
+    {
+        if (cert.HasPrivateKey) return cert;
+
+        var privateKeyInfo = PrivateKeyInfoFactory.CreatePrivateKeyInfo(privateKey);
+        using var rsa = RSA.Create();
+        rsa.ImportPkcs8PrivateKey(privateKeyInfo.GetEncoded(), out _);
+
+        using var withKey = cert.CopyWithPrivateKey(rsa);
+        var pfx = withKey.Export(X509ContentType.Pkcs12);
+
+        var result = new X509Certificate2(pfx, (string?)null, X509KeyStorageFlags.EphemeralKeySet);
+        if (!result.HasPrivateKey)
+            throw new InvalidOperationException("证书私钥绑定失败");
+
+        return result;
     }
 
     #endregion
 
     #region 序列化 / 反序列化
+
+    private static X509Certificate2 LoadCertificate(string path)
+    {
+        var pem = File.ReadAllText(path);
+        return pem.Contains("-----BEGIN CERTIFICATE-----", StringComparison.Ordinal)
+            ? X509Certificate2.CreateFromPem(pem)
+            : new X509Certificate2(path);
+    }
 
     private static void SaveCertificate(X509Certificate2 cert, string path)
     {
@@ -248,7 +398,12 @@ public class CertificateManager
 
     private static void SavePrivateKey(AsymmetricKeyParameter key, string path)
     {
-        using var textWriter = new StreamWriter(path, false, Encoding.ASCII);
+        using var stream = new FileStream(path, FileMode.Create, FileAccess.Write, FileShare.None);
+
+        // 先把权限收紧，再写入私钥内容，避免出现“内容已落盘但权限还是默认值”的窗口
+        RestrictPrivateKeyPermissions(path);
+
+        using var textWriter = new StreamWriter(stream, Encoding.ASCII);
         var pemWriter = new PemWriter(textWriter);
         pemWriter.WriteObject(key);
     }

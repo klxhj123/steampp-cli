@@ -1,7 +1,6 @@
 using System.Net;
 using System.Net.Http;
-using System.Net.Security;
-using System.Security.Cryptography.X509Certificates;
+using System.Net.Sockets;
 using System.Text;
 using Microsoft.AspNetCore.Builder;
 using Microsoft.AspNetCore.Hosting;
@@ -60,6 +59,9 @@ public class ProxyService : IAsyncDisposable
             if (_config.Mode == "reverse" || _config.EnableHttpToHttps)
             {
                 var (rootCert, _) = _certManager.GetOrCreateRootCertificate();
+                if (!rootCert.HasPrivateKey)
+                    throw new InvalidOperationException(
+                        "根证书缺少私钥，无法签发域名证书。请删除证书目录后重新执行 'steampp cert install'。");
                 Console.WriteLine($"[Proxy] 根证书已准备: CN={rootCert.Subject}, 有效期至={rootCert.NotAfter:yyyy-MM-dd}");
             }
 
@@ -88,7 +90,8 @@ public class ProxyService : IAsyncDisposable
                     _flowStats,
                     _config.TunnelBufferSize,
                     _config.TunnelIdleTimeoutSeconds,
-                    _config.MaxConnections);
+                    _config.MaxConnections,
+                    _config.AllowLocalTargets);
                 await _httpProxy.StartAsync();
             }
 
@@ -151,14 +154,13 @@ public class ProxyService : IAsyncDisposable
             })
             .ConfigurePrimaryHttpMessageHandler(() =>
             {
+                // 不再关闭上游证书校验：保留原始 Host/SNI，只把实际建连目标换成加速解析器选出的 IP，
+                // 这样证书仍然按域名校验，IP 被投毒或配错时会直接失败而不是静默连错主机。
                 return new SocketsHttpHandler
                 {
                     MaxConnectionsPerServer = 100,
                     EnableMultipleHttp2Connections = true,
-                    SslOptions = new SslClientAuthenticationOptions
-                    {
-                        RemoteCertificateValidationCallback = (_, _, _, _) => true
-                    }
+                    ConnectCallback = (context, ct) => new ValueTask<Stream>(ConnectUpstreamAsync(context, ct))
                 };
             });
 
@@ -172,15 +174,31 @@ public class ProxyService : IAsyncDisposable
             options.Listen(IPAddress.Parse(_config.ListenIp), _config.HttpPort);
             Console.WriteLine($"[Proxy] HTTP 反代监听: {_config.ListenIp}:{_config.HttpPort}");
 
+            // 证书只为已配置的域名签发，避免任意 SNI 触发 RSA 生成（CPU/磁盘耗尽）
+            var allowedDomains = new HashSet<string>(
+                _config.DomainMappings
+                    .Select(m => m.Domain)
+                    .Where(d => !string.IsNullOrWhiteSpace(d)),
+                StringComparer.OrdinalIgnoreCase);
+
+            if (allowedDomains.Count == 0)
+                Console.WriteLine("[Proxy] 警告: domain_mappings 为空，HTTPS 反代将为任意 SNI 动态签发证书");
+
             options.Listen(IPAddress.Parse(_config.ListenIp), _config.HttpsPort, listenOptions =>
             {
                 listenOptions.UseHttps(httpsOptions =>
                 {
                     httpsOptions.ServerCertificateSelector = (context, domain) =>
                     {
-                        // 使用 SNI 域名，如果为空则生成一个通用证书
-                        var certDomain = !string.IsNullOrEmpty(domain) ? domain : "localhost";
-                        return _certManager.GetOrCreateDomainCertificate(certDomain);
+                        if (string.IsNullOrEmpty(domain)) return null;
+
+                        if (allowedDomains.Count > 0 && !IsDomainAllowed(domain, allowedDomains))
+                        {
+                            Console.WriteLine($"[Proxy] 拒绝为未配置的域名签发证书: {domain}");
+                            return null;
+                        }
+
+                        return _certManager.GetOrCreateDomainCertificate(domain);
                     };
                 });
             });
@@ -246,6 +264,39 @@ public class ProxyService : IAsyncDisposable
         return $"{scheme}://{host}{path}{query}";
     }
 
+    private static bool IsDomainAllowed(string domain, HashSet<string> allowedDomains)
+    {
+        if (allowedDomains.Contains(domain)) return true;
+
+        foreach (var allowed in allowedDomains)
+        {
+            if (domain.EndsWith("." + allowed, StringComparison.OrdinalIgnoreCase))
+                return true;
+        }
+
+        return false;
+    }
+
+    /// <summary>
+    /// 自定义上游建连：域名仍然作为 Host/SNI 参与 TLS 校验，
+    /// 只有实际 TCP 目标换成加速解析器（domain_mappings / IP 池 / DoH）选出的 IP。
+    /// </summary>
+    private async Task<Stream> ConnectUpstreamAsync(SocketsHttpConnectionContext context, CancellationToken ct)
+    {
+        var host = context.DnsEndPoint.Host;
+        var port = context.DnsEndPoint.Port;
+
+        IReadOnlyList<IPAddress> candidates = IPAddress.TryParse(host, out var direct)
+            ? new[] { direct }
+            : await _dnsResolver.ResolveAllAsync(host, ct);
+
+        var socket = await UpstreamConnector.ConnectAsync(
+                         candidates, port, _config.AllowLocalTargets, _dnsResolver.MarkIpFailed, ct)
+                     ?? throw new HttpRequestException($"无法连接上游主机: {host}:{port}");
+
+        return new NetworkStream(socket, ownsSocket: true);
+    }
+
     private async Task HandleConnectAsync(HttpContext context)
     {
         // 在 Kestrel 的 HTTPS 监听中，CONNECT 不会走这里
@@ -258,10 +309,9 @@ public class ProxyService : IAsyncDisposable
 
     private async Task ForwardHttpRequestAsync(HttpContext context)
     {
-        var originalUrl = GetRequestUrl(context.Request);
-        var targetUrl = BuildTargetUrl(context);
+        var targetUrl = GetRequestUrl(context.Request);
 
-        Console.WriteLine($"[HTTP] {context.Request.Method} {originalUrl} -> {targetUrl}");
+        Console.WriteLine($"[HTTP] {context.Request.Method} {targetUrl}");
 
         var clientFactory = context.RequestServices.GetRequiredService<IHttpClientFactory>();
         using var client = clientFactory.CreateClient("proxy-client");
@@ -339,7 +389,7 @@ public class ProxyService : IAsyncDisposable
                 using var buffer = new MemoryStream();
                 await responseStream.CopyToAsync(buffer);
                 var html = Encoding.UTF8.GetString(buffer.ToArray());
-                var modifiedHtml = InjectScripts(originalUrl, html);
+                var modifiedHtml = InjectScripts(targetUrl, html);
                 var modifiedBytes = Encoding.UTF8.GetBytes(modifiedHtml);
 
                 context.Response.ContentLength = modifiedBytes.Length;
@@ -383,26 +433,6 @@ public class ProxyService : IAsyncDisposable
     {
         return name.Equals("Transfer-Encoding", StringComparison.OrdinalIgnoreCase) ||
                name.Equals("Connection", StringComparison.OrdinalIgnoreCase);
-    }
-
-    private string BuildTargetUrl(HttpContext context)
-    {
-        var url = GetRequestUrl(context.Request);
-
-        if (_config.Mode == "reverse")
-        {
-            var host = context.Request.Host.Host;
-            foreach (var mapping in _config.DomainMappings)
-            {
-                if (mapping.Domain.Equals(host, StringComparison.OrdinalIgnoreCase) && !string.IsNullOrEmpty(mapping.TargetIp))
-                {
-                    url = url.Replace(host, mapping.TargetIp);
-                    break;
-                }
-            }
-        }
-
-        return url;
     }
 
     private string InjectScripts(string url, string html)

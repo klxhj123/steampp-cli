@@ -16,9 +16,11 @@ public class DnsResolver
     private readonly ConcurrentDictionary<string, DateTime> _failedIps = new(); // 失败 IP 黑名单
     private readonly TimeSpan _cacheTtl = TimeSpan.FromMinutes(10);
     private readonly TimeSpan _failureBlacklistTtl = TimeSpan.FromMinutes(2); // 失败 IP 黑名单 2 分钟
-    private bool _useBuiltinAccelPool = true;
+    private readonly bool _useBuiltinAccelPool;
+    private readonly bool _enableDoh;
 
-    public DnsResolver(HttpClient httpClient, List<string>? dohServers = null)
+    public DnsResolver(HttpClient httpClient, List<string>? dohServers = null,
+        bool enableDoh = true, bool useBuiltinAccelPool = true)
     {
         _httpClient = httpClient;
         _dohServers = dohServers ?? new List<string>
@@ -26,16 +28,23 @@ public class DnsResolver
             "https://dns.google/dns-query",
             "https://cloudflare-dns.com/dns-query"
         };
+        _enableDoh = enableDoh;
+        _useBuiltinAccelPool = useBuiltinAccelPool;
     }
 
-    public void EnableBuiltinAccelPool(bool enabled) => _useBuiltinAccelPool = enabled;
-
     /// <summary>
-    /// 标记某 IP 失败（加入黑名单 2 分钟）
+    /// 标记某 IP 失败（加入黑名单 2 分钟），并让包含该 IP 的缓存立即失效，
+    /// 否则故障转移要等 10 分钟缓存过期才生效。
     /// </summary>
     public void MarkIpFailed(IPAddress ip)
     {
         _failedIps[ip.ToString()] = DateTime.UtcNow.Add(_failureBlacklistTtl);
+
+        foreach (var (domain, entry) in _cache)
+        {
+            if (entry.Addresses.Contains(ip))
+                _cache.TryRemove(domain, out _);
+        }
     }
 
     private bool IsBlacklisted(IPAddress ip)
@@ -54,38 +63,53 @@ public class DnsResolver
         _cache.TryRemove(domain, out _);
     }
 
-    public async Task<IPAddress?> ResolveAsync(string domain, CancellationToken cancellationToken = default)
+    /// <summary>
+    /// 解析域名，返回按优先级排序的全部候选 IP（跳过黑名单）。
+    /// 加速池全部失效时不再退回已知失败 IP，而是回落到 DoH / 系统 DNS。
+    /// </summary>
+    public async Task<IReadOnlyList<IPAddress>> ResolveAllAsync(string domain, CancellationToken cancellationToken = default)
     {
         domain = domain.ToLowerInvariant();
 
         if (_domainOverrides.TryGetValue(domain, out var overrideIp))
         {
             if (IPAddress.TryParse(overrideIp, out var addr))
-                return addr;
+                return new[] { addr };
         }
 
         if (_cache.TryGetValue(domain, out var cached) && cached.Expires > DateTime.UtcNow)
-            return cached.Addresses.FirstOrDefault();
+        {
+            var usable = FilterBlacklisted(cached.Addresses);
+            if (usable.Length > 0)
+                return usable;
+
+            _cache.TryRemove(domain, out _);
+        }
 
         if (_useBuiltinAccelPool && _builtinPool.TryGetValue(domain, out var accelIps) && accelIps.Length > 0)
         {
-            // 故障转移：优先返回不在黑名单的 IP
-            var healthy = accelIps.Where(ip => !IsBlacklisted(ip)).ToArray();
-            var candidates = healthy.Length > 0 ? healthy : accelIps; // 全部失败则用原列表
-            _cache[domain] = (candidates, DateTime.UtcNow.Add(_cacheTtl));
-            return candidates[0];
-        }
-
-        try
-        {
-            var result = await ResolveViaDohAsync(domain, cancellationToken);
-            if (result != null && result.Length > 0)
+            // 故障转移：只返回不在黑名单里的 IP
+            var healthy = FilterBlacklisted(accelIps);
+            if (healthy.Length > 0)
             {
-                _cache[domain] = (result, DateTime.UtcNow.Add(_cacheTtl));
-                return result.First();
+                _cache[domain] = (healthy, DateTime.UtcNow.Add(_cacheTtl));
+                return healthy;
             }
         }
-        catch { }
+
+        if (_enableDoh)
+        {
+            try
+            {
+                var result = await ResolveViaDohAsync(domain, cancellationToken);
+                if (result != null && result.Length > 0)
+                {
+                    _cache[domain] = (result, DateTime.UtcNow.Add(_cacheTtl));
+                    return result;
+                }
+            }
+            catch { }
+        }
 
         try
         {
@@ -93,13 +117,16 @@ public class DnsResolver
             if (addresses.Length > 0)
             {
                 _cache[domain] = (addresses, DateTime.UtcNow.Add(_cacheTtl));
-                return addresses.First();
+                return addresses;
             }
         }
         catch { }
 
-        return null;
+        return Array.Empty<IPAddress>();
     }
+
+    private IPAddress[] FilterBlacklisted(IPAddress[] addresses)
+        => addresses.Where(ip => !IsBlacklisted(ip)).ToArray();
 
     private async Task<IPAddress[]?> ResolveViaDohAsync(string domain, CancellationToken cancellationToken)
     {
@@ -172,7 +199,7 @@ public class DnsResolver
             ["packages.githubusercontent.com"] = ParseIps("20.205.243.166", "140.82.112.4"),
             ["npm.pkg.github.com"] = ParseIps("20.205.243.166", "140.82.112.4"),
 
-            ["registry.npmjs.org"] = ParseIps("20.205.243.166", "104.16.26.35", "104.16.27.35"),
+            ["registry.npmjs.org"] = ParseIps("104.16.26.35", "104.16.27.35"),
 
             ["store.steampowered.com"] = ParseIps("23.45.137.89", "104.96.222.14", "185.25.180.33", "23.22.173.20", "107.154.104.34"),
             ["steamcommunity.com"] = ParseIps("23.45.137.89", "104.96.222.14", "107.154.104.34", "185.25.180.33"),
@@ -181,15 +208,10 @@ public class DnsResolver
             ["steamcdn-a.akamaihd.net"] = ParseIps("23.45.137.89", "104.96.222.14", "107.154.104.34", "185.25.180.33"),
             ["cdn.cloudflare.net"] = ParseIps("104.16.132.229", "104.16.133.229", "104.16.134.229"),
 
-            ["registry-1.docker.io"] = ParseIps("20.205.243.166", "140.82.112.4"),
-            ["auth.docker.io"] = ParseIps("20.205.243.166", "140.82.112.4"),
             ["production.cloudflare.docker.com"] = ParseIps("104.16.132.229", "104.16.133.229"),
 
             ["gitee.com"] = ParseIps("180.97.125.228", "180.97.125.227"),
             ["www.gitee.com"] = ParseIps("180.97.125.228", "180.97.125.227"),
-
-            ["huggingface.co"] = ParseIps("20.205.243.166", "140.82.112.4"),
-            ["cdn-lfs.hf.co"] = ParseIps("20.205.243.166", "140.82.112.4"),
         };
 
         private static IPAddress[] ParseIps(params string[] ips)

@@ -122,6 +122,12 @@ public class ProxyConfig
     [JsonPropertyName("tunnel_buffer_size")]
     public int TunnelBufferSize { get; set; } = 81920;
 
+    /// <summary>
+    /// 允许代理连接本机 / 链路本地地址（默认关闭，防止被当作访问云元数据的跳板）
+    /// </summary>
+    [JsonPropertyName("allow_local_targets")]
+    public bool AllowLocalTargets { get; set; } = false;
+
     public static readonly JsonSerializerOptions JsonOptions = new()
     {
         WriteIndented = true,

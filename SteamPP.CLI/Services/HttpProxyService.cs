@@ -16,6 +16,7 @@ public class HttpProxyService : IAsyncDisposable
     private readonly int _bufferSize;
     private readonly TimeSpan _tunnelIdleTimeout;
     private readonly int _maxConnections;
+    private readonly bool _allowLocalTargets;
     private int _currentConnections;
     private TcpListener? _listener;
     private bool _running;
@@ -25,13 +26,13 @@ public class HttpProxyService : IAsyncDisposable
 
     // 超时配置
     private static readonly TimeSpan HeaderReadTimeout = TimeSpan.FromSeconds(30);
-    private static readonly TimeSpan ConnectTimeout = TimeSpan.FromSeconds(15);
     private const int MaxHeaderSize = 65536;
 
     public bool IsRunning => _running;
 
     public HttpProxyService(string listenIp, int port, DnsResolver dnsResolver, FlowStatisticService flowStats,
-        int bufferSize = 81920, int tunnelIdleTimeoutSeconds = 300, int maxConnections = 0)
+        int bufferSize = 81920, int tunnelIdleTimeoutSeconds = 300, int maxConnections = 0,
+        bool allowLocalTargets = false)
     {
         _listenIp = listenIp;
         _port = port;
@@ -40,6 +41,7 @@ public class HttpProxyService : IAsyncDisposable
         _bufferSize = bufferSize;
         _tunnelIdleTimeout = TimeSpan.FromSeconds(tunnelIdleTimeoutSeconds);
         _maxConnections = maxConnections;
+        _allowLocalTargets = allowLocalTargets;
     }
 
     public async Task StartAsync()
@@ -117,9 +119,9 @@ public class HttpProxyService : IAsyncDisposable
             headerCts.CancelAfter(HeaderReadTimeout);
 
             var header = await ReadHttpRequestHeaderAsync(clientStream, headerCts.Token);
-            if (header == null || header.Length == 0) return;
+            if (header.Header == null || header.Header.Length == 0) return;
 
-            var lines = Encoding.ASCII.GetString(header).Split("\r\n");
+            var lines = Encoding.ASCII.GetString(header.Header).Split("\r\n");
             var firstLine = lines[0];
             var parts = firstLine.Split(' ');
             if (parts.Length < 3) return;
@@ -148,11 +150,11 @@ public class HttpProxyService : IAsyncDisposable
 
             if (method.Equals("CONNECT", StringComparison.OrdinalIgnoreCase))
             {
-                await HandleConnectTunnelAsync(client, clientStream, target, ct);
+                await HandleConnectTunnelAsync(clientStream, target, header.Leftover, ct);
             }
             else
             {
-                await HandleHttpForwardAsync(clientStream, method, target, httpVersion, host, headers, ct);
+                await HandleHttpForwardAsync(clientStream, method, target, httpVersion, host, headers, header.Leftover, ct);
             }
         }
         catch (OperationCanceledException) { }
@@ -170,17 +172,21 @@ public class HttpProxyService : IAsyncDisposable
     /// <summary>
     /// HTTPS CONNECT 隧道 - 让客户端和目标服务器直接建立 TLS
     /// </summary>
-    private async Task HandleConnectTunnelAsync(TcpClient client, NetworkStream clientStream, string target, CancellationToken ct)
+    private async Task HandleConnectTunnelAsync(NetworkStream clientStream, string target, byte[] leftover, CancellationToken ct)
     {
-        var segments = target.Split(':');
-        var host = segments[0];
-        var port = segments.Length > 1 && int.TryParse(segments[1], out var p) ? p : 443;
+        var (host, port) = ParseTarget(target, 443);
+
+        if (string.IsNullOrEmpty(host))
+        {
+            await WriteErrorAsync(clientStream, "400 Bad Request", ct);
+            return;
+        }
 
         try
         {
-            // 解析目标 IP（失败则尝试当 IP 解析，再失败则报错）
-            var resolvedIp = await ResolveHostAsync(host, ct);
-            if (resolvedIp == null)
+            // 解析候选 IP，逐个尝试建连（不可达的 IP 自动进黑名单换下一个）
+            var candidates = await ResolveCandidatesAsync(host, ct);
+            if (candidates.Count == 0)
             {
                 Console.WriteLine($"[CONNECT] 无法解析: {host}");
                 await WriteErrorAsync(clientStream, "502 Bad Gateway", ct);
@@ -188,16 +194,20 @@ public class HttpProxyService : IAsyncDisposable
                 return;
             }
 
-            Console.WriteLine($"[CONNECT] {host}:{port} -> {resolvedIp}");
+            using var upstream = await UpstreamConnector.ConnectAsync(
+                candidates, port, _allowLocalTargets, _dnsResolver.MarkIpFailed, ct);
 
-            using var upstream = new TcpClient();
-            upstream.NoDelay = true;
+            if (upstream == null)
+            {
+                Console.WriteLine($"[CONNECT] 所有候选 IP 均不可用: {host}:{port}");
+                await WriteErrorAsync(clientStream, "502 Bad Gateway", ct);
+                _flowStats.IncrementFailed();
+                return;
+            }
 
-            using var connectCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
-            connectCts.CancelAfter(ConnectTimeout);
-            await upstream.ConnectAsync(resolvedIp, port, connectCts.Token);
+            Console.WriteLine($"[CONNECT] {host}:{port} -> {upstream.RemoteEndPoint}");
 
-            using var upstreamStream = upstream.GetStream();
+            using var upstreamStream = new NetworkStream(upstream, ownsSocket: false);
 
             // 回复 200 Connection Established
             var okResponse = Encoding.ASCII.GetBytes("HTTP/1.1 200 Connection Established\r\nProxy-Agent: Steam++\r\n\r\n");
@@ -206,51 +216,65 @@ public class HttpProxyService : IAsyncDisposable
 
             _flowStats.IncrementSuccess();
 
-            // 双向转发 - 等双方都完成才关闭（带空闲超时）
-            using var tunnelCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
-            tunnelCts.CancelAfter(_tunnelIdleTimeout);
+            // 客户端可能把 TLS ClientHello 和 CONNECT 一起发过来，这些已读字节必须转发
+            if (leftover.Length > 0)
+            {
+                await upstreamStream.WriteAsync(leftover, ct);
+                await upstreamStream.FlushAsync(ct);
+            }
 
-            var t1 = TunnelCopyAsync(clientStream, upstreamStream, "C->U", tunnelCts.Token);
-            var t2 = TunnelCopyAsync(upstreamStream, clientStream, "U->C", tunnelCts.Token);
+            // 双向转发 - 只有双方都静默超过空闲超时才关闭
+            using var idle = new IdleWatchdog(_tunnelIdleTimeout, ct);
+            var t1 = TunnelCopyAsync(clientStream, upstreamStream, "C->U", idle);
+            var t2 = TunnelCopyAsync(upstreamStream, clientStream, "U->C", idle);
             await Task.WhenAll(t1, t2);
+        }
+        catch (OperationCanceledException)
+        {
+            _flowStats.IncrementFailed();
         }
         catch (Exception ex)
         {
             Console.WriteLine($"[CONNECT] 隧道失败: {host}:{port} - {ex.Message}");
-            // 连接失败时把 IP 加入黑名单，下次换其他 IP
-            if (ex is SocketException or TimeoutException or OperationCanceledException)
-            {
-                var failedIp = await ResolveHostAsync(host, CancellationToken.None);
-                if (failedIp != null) _dnsResolver.MarkIpFailed(failedIp);
-            }
             _flowStats.IncrementFailed();
             try { await WriteErrorAsync(clientStream, "502 Bad Gateway", ct); } catch { }
         }
     }
 
-    private async Task TunnelCopyAsync(NetworkStream from, NetworkStream to, string dir, CancellationToken ct)
+    private async Task TunnelCopyAsync(NetworkStream from, NetworkStream to, string dir, IdleWatchdog idle)
     {
         var buffer = new byte[_bufferSize];
+        var ct = idle.Token;
+
         try
         {
             int bytesRead;
             while ((bytesRead = await from.ReadAsync(buffer, 0, buffer.Length, ct)) > 0)
             {
+                idle.Touch();
                 await to.WriteAsync(buffer, 0, bytesRead, ct);
                 await to.FlushAsync(ct);
+                idle.Touch();
                 if (dir == "C->U") _flowStats.AddSent(bytesRead);
                 else _flowStats.AddReceived(bytesRead);
             }
+
+            // 一侧读到 EOF：半关闭对端的写方向，另一侧仍可继续收数据
+            try { to.Socket.Shutdown(SocketShutdown.Send); } catch { }
         }
-        catch when (!ct.IsCancellationRequested) { }
         catch (OperationCanceledException) { }
+        catch
+        {
+            // 真正的 IO 错误：结束整条隧道，避免另一方向空等到空闲超时
+            idle.Cancel();
+        }
     }
 
     /// <summary>
     /// HTTP 直接转发 - 支持所有 HTTP 方法（GET/POST/PUT/DELETE 等）
     /// </summary>
     private async Task HandleHttpForwardAsync(NetworkStream clientStream, string method, string targetUrl,
-        string httpVersion, string host, Dictionary<string, string> headers, CancellationToken ct)
+        string httpVersion, string host, Dictionary<string, string> headers, byte[] leftover, CancellationToken ct)
     {
         Console.WriteLine($"[HTTP] {method} {targetUrl}");
 
@@ -275,8 +299,8 @@ public class HttpProxyService : IAsyncDisposable
             var targetHost = uri.Host;
             var targetPort = uri.Port;
 
-            var resolvedIp = await ResolveHostAsync(targetHost, ct);
-            if (resolvedIp == null)
+            var candidates = await ResolveCandidatesAsync(targetHost, ct);
+            if (candidates.Count == 0)
             {
                 Console.WriteLine($"[HTTP] 无法解析: {targetHost}");
                 await WriteErrorAsync(clientStream, "502 Bad Gateway", ct);
@@ -284,14 +308,18 @@ public class HttpProxyService : IAsyncDisposable
                 return;
             }
 
-            using var upstream = new TcpClient();
-            upstream.NoDelay = true;
+            using var upstream = await UpstreamConnector.ConnectAsync(
+                candidates, targetPort, _allowLocalTargets, _dnsResolver.MarkIpFailed, ct);
 
-            using var connectCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
-            connectCts.CancelAfter(ConnectTimeout);
-            await upstream.ConnectAsync(resolvedIp, targetPort, connectCts.Token);
+            if (upstream == null)
+            {
+                Console.WriteLine($"[HTTP] 所有候选 IP 均不可用: {targetHost}:{targetPort}");
+                await WriteErrorAsync(clientStream, "502 Bad Gateway", ct);
+                _flowStats.IncrementFailed();
+                return;
+            }
 
-            using var upstreamStream = upstream.GetStream();
+            using var upstreamStream = new NetworkStream(upstream, ownsSocket: false);
 
             // 构建转发请求 - 保留原始方法
             var sb = new StringBuilder();
@@ -309,16 +337,19 @@ public class HttpProxyService : IAsyncDisposable
 
             var requestBytes = Encoding.ASCII.GetBytes(sb.ToString());
             await upstreamStream.WriteAsync(requestBytes, ct);
+
+            // 与请求头一起读进来的请求体必须补发，否则 POST 会被截断
+            if (leftover.Length > 0)
+                await upstreamStream.WriteAsync(leftover, ct);
+
             await upstreamStream.FlushAsync(ct);
 
             _flowStats.IncrementSuccess();
 
             // 双向转发（POST 等方法客户端可能继续发送请求体）
-            using var tunnelCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
-            tunnelCts.CancelAfter(_tunnelIdleTimeout);
-
-            var t1 = TunnelCopyAsync(clientStream, upstreamStream, "C->U", tunnelCts.Token);
-            var t2 = TunnelCopyAsync(upstreamStream, clientStream, "U->C", tunnelCts.Token);
+            using var idle = new IdleWatchdog(_tunnelIdleTimeout, ct);
+            var t1 = TunnelCopyAsync(clientStream, upstreamStream, "C->U", idle);
+            var t2 = TunnelCopyAsync(upstreamStream, clientStream, "U->C", idle);
             await Task.WhenAll(t1, t2);
         }
         catch (Exception ex)
@@ -330,16 +361,42 @@ public class HttpProxyService : IAsyncDisposable
     }
 
     /// <summary>
-    /// 解析主机名 - 失败时尝试当 IP 解析，都失败返回 null
+    /// 解析主机名，返回全部候选 IP（失败时返回空列表）
     /// </summary>
-    private async Task<IPAddress?> ResolveHostAsync(string host, CancellationToken ct)
+    private async Task<IReadOnlyList<IPAddress>> ResolveCandidatesAsync(string host, CancellationToken ct)
     {
         // 先尝试当 IP 解析
         if (IPAddress.TryParse(host, out var direct))
-            return direct;
+            return new[] { direct };
 
         // 用 DNS 解析器
-        return await _dnsResolver.ResolveAsync(host, ct);
+        return await _dnsResolver.ResolveAllAsync(host, ct);
+    }
+
+    /// <summary>
+    /// 解析 CONNECT / Host 里的 host:port，兼容 IPv6 字面量 [::1]:443
+    /// </summary>
+    private static (string Host, int Port) ParseTarget(string target, int defaultPort)
+    {
+        if (target.StartsWith('['))
+        {
+            var end = target.IndexOf(']');
+            if (end > 0)
+            {
+                var ipv6Host = target[1..end];
+                var rest = target[(end + 1)..];
+                if (rest.StartsWith(':') && int.TryParse(rest[1..], out var ipv6Port) && ipv6Port is > 0 and <= 65535)
+                    return (ipv6Host, ipv6Port);
+                return (ipv6Host, defaultPort);
+            }
+            return (string.Empty, defaultPort);
+        }
+
+        var idx = target.LastIndexOf(':');
+        if (idx > 0 && int.TryParse(target[(idx + 1)..], out var port) && port is > 0 and <= 65535)
+            return (target[..idx], port);
+
+        return (target, defaultPort);
     }
 
     private static async Task WriteErrorAsync(NetworkStream stream, string status, CancellationToken ct)
@@ -350,9 +407,10 @@ public class HttpProxyService : IAsyncDisposable
 
     /// <summary>
     /// 读取 HTTP 请求头直到 \r\n\r\n
-    /// 使用 MemoryStream.GetBuffer 避免重复拷贝，只扫描新读取区域附近
+    /// 返回头部字节，以及“和头部一起读进缓冲区、但属于请求体”的剩余字节，
+    /// 后者必须补发给上游，否则 POST 请求体会被截断。
     /// </summary>
-    private static async Task<byte[]?> ReadHttpRequestHeaderAsync(NetworkStream stream, CancellationToken ct)
+    private static async Task<(byte[]? Header, byte[] Leftover)> ReadHttpRequestHeaderAsync(NetworkStream stream, CancellationToken ct)
     {
         var buffer = new byte[8192];
         var ms = new MemoryStream();
@@ -372,12 +430,25 @@ public class HttpProxyService : IAsyncDisposable
             for (int i = start; i <= len - 4; i++)
             {
                 if (bytes[i] == 0x0D && bytes[i + 1] == 0x0A && bytes[i + 2] == 0x0D && bytes[i + 3] == 0x0A)
-                    return ms.ToArray();
+                {
+                    var headerEnd = i + 4;
+                    var header = new byte[headerEnd];
+                    Buffer.BlockCopy(bytes, 0, header, 0, headerEnd);
+
+                    var leftover = Array.Empty<byte>();
+                    if (len > headerEnd)
+                    {
+                        leftover = new byte[len - headerEnd];
+                        Buffer.BlockCopy(bytes, headerEnd, leftover, 0, leftover.Length);
+                    }
+
+                    return (header, leftover);
+                }
             }
             scanStart = len;
         }
 
-        return ms.Length > 0 ? ms.ToArray() : null;
+        return (ms.Length > 0 ? ms.ToArray() : null, Array.Empty<byte>());
     }
 
     public async ValueTask DisposeAsync()
